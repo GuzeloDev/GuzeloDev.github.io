@@ -1,0 +1,208 @@
+name: Guzelo 手机发布
+run-name: "Guzelo · 手机发布 #${{ github.run_number }}"
+on:
+  workflow_dispatch:
+    inputs:
+      packet:
+        description: "从 https://guzelodev.github.io/publish.html 复制发布内容，仅限公开信息"
+        required: true
+        type: string
+
+permissions: {}
+concurrency:
+  group: guzelo-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    name: 校验、发布并检查中俄双语官网
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository_id == '1502568118' &&
+      github.repository_owner_id == '370868257' &&
+      github.actor_id == github.repository_owner_id &&
+      github.triggering_actor == github.repository_owner &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      pages: write
+    steps:
+      - name: 确认本人权限与当前版本
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git --hostname github.com
+          git init --quiet --initial-branch=main
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --quiet --no-tags --depth=1 origin main
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA" || { echo '::error::官网版本有变化，请返回表单重新提交。'; exit 1; }
+          git reset --quiet --hard FETCH_HEAD
+      - name: 校验公开信息并生成八个页面
+        shell: python
+        run: |
+          """Update only Guzelo's eight public pages. Inputs must not contain private information."""
+          import json, os, re, sys
+          from pathlib import Path
+          from datetime import datetime, timezone
+          from urllib.parse import urlsplit, unquote
+          from html import escape
+
+          schools = [
+              ('谢切诺夫大学', 'sechenov.ru', 'https://student.sechenov.ru/'),
+              ('莫斯科国立大学', 'msu.ru', 'https://lk.msu.ru/'),
+              ('圣彼得堡国立大学', 'spbu.ru', 'https://timetable.spbu.ru/'),
+              ('俄罗斯人民友谊大学', 'rudn.ru', 'https://www.rudn.ru/education/schedule'),
+              ('俄罗斯高等经济大学', 'hse.ru', 'https://ruz.hse.ru/'),
+              ('喀山联邦大学', 'kpfu.ru', 'https://kpfu.ru/studentu/')
+          ]
+          phases = [('内测准备中','Подготовка к тесту'), ('内测开放','Открыто тестирование'), ('已上架','В App Store')]
+          def check(ok, message):
+              if not ok: sys.exit('::error::' + message)
+          def clean(text):
+              return isinstance(text,str) and not re.search(r'[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]', text)
+          def validate(s):
+              check(re.fullmatch(r'[0-9]{1,3}\.[0-9]{1,3}(?:\.[0-9]{1,3})?',s['version']), '版本号示例 2.7.0')
+              target = s['url']
+              allowed = [r'',r'https://testflight\.apple\.com/join/[a-zA-Z0-9]+',r'https://apps\.apple\.com/(?:[a-z]{2}/)?app/(?:[a-zA-Z0-9._%~-]+/)?id[0-9]+']
+              check(s['stage'] in range(3) and len(target)<=250 and re.fullmatch(allowed[s['stage']],target) and not re.search(r'[\s\\?#]',unquote(target)), '请填写对应阶段的 Apple 官方公开链接，去掉查询参数。准备阶段请留空。')
+              check(bool(s['cn'])==bool(s['ru']), '中俄公告需一同填写。')
+              for f in ('cn','ru'):
+                  msg = s[f]
+                  check(clean(msg) and len(msg)<=300 and not re.search(r'@|https?://|(?:github_pat_|gh[pousr]_)[a-z0-9_]+|[0-9]{7,}', msg, re.I), '公告限 300 字，不能含网址、邮箱、凭证或长号码。')
+              check(len(s['entries'])==6, '学校入口数量异常。')
+              for e,(_,host,_) in zip(s['entries'],schools):
+                  if e is None: continue
+                  check(type(e)==str and len(e)<=220 and e.isascii() and re.fullmatch(r'https://(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*'+re.escape(host)+r'(?:/[\w./~-]*)?',e) and '..' not in urlsplit(e).path,'请输入该学校域名下的 HTTPS 公开地址，不能带账号、参数或锚点。')
+          def unique_object(pairs):
+              obj = dict(pairs)
+              check(len(obj) == len(pairs), '检测到重复字段，请重新复制发布内容。')
+              return obj
+
+          def reject_constant(_):
+              raise ValueError()
+
+          def update(previous, fields):
+              check(type(fields) is dict and set(fields)=={'packet'}, '只允许一个发布字段。')
+              raw = fields['packet']
+              check(type(raw) is str and 0 < len(raw) <= 8192, '发布内容为空或过长。')
+              try:
+                  data = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
+              except (ValueError, RecursionError):
+                  check(False, '发布内容无效，请复制完整的发布内容。')
+              check(type(data) is dict and set(data)=={'序号','变更'}, '发布字段不完整或包含多余信息。')
+              check(type(data['序号']) is int and data['序号']==previous['revision'], '官网序号已变化，请刷新手机发布页并重新生成。')
+              delta = data['变更']
+              keys = {'版本','阶段','下载','中文','俄文','学校'}
+              check(type(delta) is dict and set(delta)<=keys, '变更中包含未知字段或格式不正确。')
+              def safe(v):
+                  return type(v) is str and clean(v) and not re.search(r'[\ud800-\udfff]',v) and v==v.strip()
+              check(all(safe(delta[k]) for k in delta if k!='学校'), '字段必须是纯文本，不含首尾空格或控制字符。')
+              check(('中文' in delta)==('俄文' in delta), '中文和俄文公告必须同时填写或一起撤下。')
+              s = dict(previous,entries=list(previous['entries']))
+              if '阶段' in delta:
+                  opts=['内测准备中','开放 TestFlight','已上架 App Store']
+                  check(delta['阶段'] in opts and '下载' in delta,'修改阶段时须同时指定下载链接，准备阶段请填空字符串。')
+                  s['stage']=opts.index(delta['阶段'])
+              for key,attr in [('版本','version'),('下载','url'),('中文','cn'),('俄文','ru')]:
+                  if key in delta: s[attr]=delta[key]
+              links=delta.get('学校',{})
+              names=[school[0] for school in schools]
+              check(type(links) is dict and set(links)<=set(names),'请选择已支持的学校。')
+              for k,v in links.items():
+                  check(v is None or safe(v), '学校入口只接受网址或关闭标记。')
+                  s['entries'][names.index(k)]=v
+              validate(s)
+              return s
+
+          def sub(text, pattern, replacement):
+              text,n=re.subn(pattern,replacement,text,flags=re.S)
+              check(n==1,'页面模板有变化，停止发布并保留原版。')
+              return text
+          def render(text,s,ru,home):
+              text=sub(text, r'(?:<meta name="guzelo-revision" content="[0-9]+">)?</head>',lambda m:'<meta name="guzelo-revision" content="'+str(s['revision'])+'"></head>')
+              msg=escape(s['ru' if ru else 'cn'])
+              alert='<div class="news"><p class="wrap">'+msg+'</p></div>' if msg else ''
+              text=sub(text,r'</header>(?:<div class="news">.*?</div>)?<main',lambda m:'</header>'+alert+'<main')
+              if not home: return text
+              status='iOS '+s['version']+' · '+phases[s['stage']][ru]
+              text=sub(text,r'(<div class="version"><svg\b[^>]*>.*?</svg>)[^<]*</div>',lambda m:m[1]+status+'</div>')
+              cta=''
+              if s['stage']!=0:
+                  label='TestFlight' if s['stage']==1 else 'App Store'
+                  cta='<a class="btn" data-install="apple" target="_blank" rel="noreferrer" href="'+escape(s['url'])+'">'+label+'</a>'
+              text=sub(text,r'<div class="ctas">(?:<a class="btn" data-install="apple"[^>]*>[^<]*</a>)?<button class="(?:soft|btn)" id="show"',lambda m:'<div class="ctas">'+cta+'<button class="'+('soft' if cta else 'btn')+'" id="show"')
+              def grid(m):
+                  tags=re.findall(r'<a [^>]+>(.*?)</a>',m[1],re.S)
+                  check(len(tags)==6, '官网学校入口结构已改变，停止发布。')
+                  result=[]
+                  for i,(body,entry) in enumerate(zip(tags,s['entries'])):
+                      check(schools[i][0] in body, '官网学校顺序已改变，停止发布。')
+                      attr='href="'+escape(entry)+'"' if entry else 'hidden=""'
+                      result.append('<a target="_blank" rel="noreferrer" '+attr+'>'+body+'</a>')
+                  if not any(s['entries']):result.append('<p>'+['学校入口更新中','Список обновляется'][ru]+'</p>')
+                  return '<div class="schoolGrid">'+''.join(result)+'</div>'
+              return sub(text,r'<div class="schoolGrid">(.*?)</div>',grid)
+
+          def main():
+              fields=json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())['inputs']
+              path=Path('site.json')
+              s=json.loads(path.read_text()) if path.exists() else dict(version='2.7.0', stage=0, url='',cn='',ru='',entries=[x[2] for x in schools],revision=0)
+              validate(s)
+              check(type(s['revision']) is int and s['revision']>=0,'请检查发布序号。')
+              updated=update(s,fields)
+              updated['revision']+=1
+              updated['updated']=datetime.now(timezone.utc).isoformat(timespec='seconds')
+              out={}
+              for stem in ('index','privacy','support','terms'):
+                  for ru in (0,1):
+                      file=Path(stem+('-ru' if ru else '')+'.html')
+                      out[file]=render(file.read_text(),updated,ru,stem=='index')
+              out[path]=json.dumps(updated,ensure_ascii=False,indent=2)+'\n'
+              check(all(not p.is_symlink() for p in out),'输出文件格式不符合要求。')
+              for p,text in out.items():p.write_text(text)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as h:
+                  print('### 官网发布检查\n\n- iOS '+updated['version']+' · '+phases[updated['stage']][0]+'\n- 双语公告'+('已设置' if updated['cn'] else '已关闭')+'\n- 开放学校 '+str(sum(bool(x) for x in updated['entries']))+' / 6\n- 本次生成 8 个页面',file=h)
+          if __name__=='__main__': main()
+      - name: 保存公开配置和双语页面
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- site.json index.html index-ru.html support.html support-ru.html terms.html terms-ru.html privacy.html privacy-ru.html
+          git commit --quiet -m "Sync mobile publication #$GITHUB_RUN_NUMBER"
+          git push --quiet origin HEAD:refs/heads/main
+      - name: 通知 GitHub Pages 部署
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test -s site.json
+          gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" --silent
+      - name: 核验线上版本
+        shell: python
+        run: |
+          from pathlib import Path
+          import json, os, time, urllib.request
+          base='https://guzelodev.github.io/'
+          rev=json.loads(Path('site.json').read_text())['revision']
+          marker='<meta name="guzelo-revision" content="'+str(rev)+'">'
+          pending=['site.json','index.html','index-ru.html','support.html','support-ru.html','terms.html','terms-ru.html','privacy.html','privacy-ru.html']
+          for n in range(22):
+              time.sleep(9)
+              for p in pending.copy():
+                  try:
+                      with urllib.request.urlopen(base+p+'?release='+str(rev)+'&check='+str(n),timeout=6) as r:
+                          data=r.read(100000).decode()
+                      if (json.loads(data)['revision']==rev if p=='site.json' else marker in data):
+                          pending.remove(p)
+                      elif p=='site.json': break
+                  except (OSError, ValueError, KeyError):
+                      if p=='site.json': break
+              if not pending: break
+          if pending: raise SystemExit('::error::已提交，线上尚未完全更新。请稍后在「Guzelo 官网管理」选择「重新同步当前版本」。')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              print('\n[官网首页](https://guzelodev.github.io/) · [俄文首页](https://guzelodev.github.io/index-ru.html) · 已校验版本 '+str(rev),file=f)
