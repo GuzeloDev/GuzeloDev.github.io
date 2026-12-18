@@ -1,0 +1,17 @@
+{
+  "version": "2.7.0",
+  "stage": 0,
+  "url": "",
+  "cn": "",
+  "ru": "",
+  "entries": [
+    "https://student.sechenov.ru/",
+    "https://lk.msu.ru/",
+    "https://timetable.spbu.ru/",
+    "https://www.rudn.ru/education/schedule",
+    "https://ruz.hse.ru/",
+    "https://kpfu.ru/studentu/"
+  ],
+  "revision": 1,
+  "updated": "2026-12-18T21:31:28+00:00"
+}
